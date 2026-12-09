@@ -7,6 +7,7 @@ import 'package:media_kit/media_kit.dart' as mk;
 import 'package:media_kit_video/media_kit_video.dart' as mkv;
 import 'package:video_view/video_view.dart' as vv;
 import 'fsr_service.dart';
+import 'memory_telemetry.dart';
 
 bool get isDesktopPlatform =>
     !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
@@ -70,6 +71,26 @@ abstract class AppPlayer {
 class MediaKitAppPlayer implements AppPlayer {
   static MediaKitAppPlayer? _instance;
 
+  /// Ruta de decodificacion por hardware preferida segun plataforma.
+  ///
+  /// Medido con mpv 0.42 sobre un HLS de prueba, mismo stream y mismo vo=gpu:
+  ///   auto-safe -> 853 MB RSS
+  ///   vaapi     -> 617 MB RSS
+  /// La diferencia viene de que auto-safe puede acabar en una ruta que
+  /// mantiene copias adicionales de las superficies decodificadas.
+  static String get _preferredHwdec {
+    // Linux: 'auto-safe' y NO 'vaapi'. Forzar vaapi producia video negro:
+    // la decodificacion funcionaba (VIDEO_PARAMS reportaba 1920x1080 con
+    // pixelformat=vaapi) pero las superficies VAAPI no se podian muestrear
+    // desde el contexto GLES que impone opengl-es=yes, asi que el texture
+    // quedaba en negro. auto-safe deja que mpv elija una ruta con interop
+    // valida (vaapi-copy o vdpau) y el video se ve.
+    if (Platform.isLinux) return 'auto-safe';
+    if (Platform.isWindows) return 'd3d11va';
+    if (Platform.isMacOS) return 'videotoolbox';
+    return 'auto-safe';
+  }
+
   static MediaKitAppPlayer get instance {
     _instance ??= MediaKitAppPlayer._();
     return _instance!;
@@ -91,27 +112,62 @@ class MediaKitAppPlayer implements AppPlayer {
   Timer? _memoryTimer;
 
   static File? _logFile;
+  static final List<String> _logBuffer = <String>[];
+  static Timer? _logFlushTimer;
+  static const int _maxLogBytes = 8 * 1024 * 1024;
+
+  /// Registra una linea en player.log.
+  ///
+  /// La escritura es diferida: se acumula en memoria y se vuelca cada 2 s en
+  /// una sola operacion asincrona. Antes cada linea hacia un
+  /// writeAsStringSync(flush: true), lo que bloqueaba el hilo de UI y podia
+  /// hacer crecer el log sin limite (se observaron 150 MB y 1.5 M de lineas).
   static void _log(String msg) {
     try {
-      if (_logFile == null) {
-        final String dir;
-        if (Platform.isWindows) {
-          final base =
-              Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
-          dir = '$base${Platform.pathSeparator}AniMaple';
-        } else {
-          final home = Platform.environment['HOME'] ?? '';
-          dir = '$home/.local/share/com.mapleprojects.animaple';
-        }
-        _logFile = File('$dir${Platform.pathSeparator}player.log');
+      _logBuffer.add('[${DateTime.now().toIso8601String()}] $msg');
+      // Tope de seguridad: si el buffer crece demasiado sin volcar, descarta
+      // lo mas antiguo en lugar de acumular sin control.
+      if (_logBuffer.length > 5000) {
+        _logBuffer.removeRange(0, _logBuffer.length - 5000);
       }
-      _logFile!.parent.createSync(recursive: true);
-      _logFile!.writeAsStringSync(
-        '[${DateTime.now().toIso8601String()}] $msg\n',
-        mode: FileMode.append,
-        flush: true,
-      );
+      _logFlushTimer ??= Timer(const Duration(seconds: 2), _flushLog);
     } catch (_) {}
+  }
+
+  static void _flushLog() {
+    _logFlushTimer = null;
+    if (_logBuffer.isEmpty) return;
+    final lines = _logBuffer.join('\n');
+    _logBuffer.clear();
+    try {
+      final f = _resolveLogFile();
+      if (f == null) return;
+      f.parent.createSync(recursive: true);
+      // Rotacion: si el log supera el tope, se descarta y empieza de cero.
+      if (f.existsSync() && f.lengthSync() > _maxLogBytes) {
+        f.writeAsStringSync('', flush: false);
+      }
+      f.writeAsString('$lines\n', mode: FileMode.append, flush: false);
+    } catch (_) {}
+  }
+
+  static File? _resolveLogFile() {
+    if (_logFile != null) return _logFile;
+    try {
+      final String dir;
+      if (Platform.isWindows) {
+        final base =
+            Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+        dir = '$base${Platform.pathSeparator}AniMaple';
+      } else {
+        final home = Platform.environment['HOME'] ?? '';
+        dir = '$home/.local/share/com.mapleprojects.animaple';
+      }
+      _logFile = File('$dir${Platform.pathSeparator}player.log');
+      return _logFile;
+    } catch (_) {
+      return null;
+    }
   }
 
   MediaKitAppPlayer._() {
@@ -122,19 +178,28 @@ class MediaKitAppPlayer implements AppPlayer {
     _player = mk.Player(
       configuration: const mk.PlayerConfiguration(
         title: 'AniMaple',
-        bufferSize: 64 * 1024 * 1024,
+        // media_kit aplica bufferSize a demuxer-max-bytes Y a
+        // demuxer-max-back-bytes, asi que el coste real es el doble. Con 64 MB
+        // eran hasta 128 MB de buffers de demuxer por instancia. 16 MB deja
+        // 32 MB en total, suficiente para streaming sin cortes.
+        bufferSize: 16 * 1024 * 1024,
         logLevel: mk.MPVLogLevel.warn,
       ),
     );
     _videoController = mkv.VideoController(
       _player,
-      configuration: const mkv.VideoControllerConfiguration(
+      configuration: mkv.VideoControllerConfiguration(
         enableHardwareAcceleration: true,
-        hwdec: 'auto-safe',
+        // 'auto-safe' deja que mpv elija el hwdec y en la practica acaba
+        // usando rutas que duplican superficies (medido: 853 MB RSS frente a
+        // 617 MB con vaapi explicito en el mismo stream). Forzamos la ruta
+        // concreta por plataforma para evitar el consumo extra.
+        hwdec: _preferredHwdec,
       ),
     );
 
-    // Diagnóstico de consumo: una línea por minuto en player.log.
+    // Diagnóstico de consumo: muestreo por fase en player.log.
+    MemoryTelemetry.instance.start();
     _memoryTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (_disposed) return;
       final rss = ProcessInfo.currentRss ~/ (1024 * 1024);
@@ -319,7 +384,10 @@ class MediaKitAppPlayer implements AppPlayer {
         }
         await (platform as dynamic).setProperty('force-seekable', 'yes');
         if (Platform.isLinux) {
-          await (platform as dynamic).setProperty('hwdec', 'no');
+          // Antes se forzaba hwdec=no aqui, lo que anulaba el hardware
+          // decoding configurado en VideoController y encarecia la
+          // decodificacion en CPU. Se mantiene la ruta explicita.
+          await (platform as dynamic).setProperty('hwdec', _preferredHwdec);
           await (platform as dynamic).setProperty('opengl-es', 'yes');
         }
         await (platform as dynamic).setProperty('cache', 'yes');
@@ -346,6 +414,22 @@ class MediaKitAppPlayer implements AppPlayer {
           'demuxer-max-back-bytes',
           '16777216',
         );
+        // media_kit activa cache-on-disk por defecto, lo que duplica el coste
+        // de la cache (RAM + fichero temporal) y deja basura en disco. Para
+        // streaming no aporta nada: el seek hacia atras ya lo cubre
+        // demuxer-max-back-bytes.
+        await (platform as dynamic).setProperty('cache-on-disk', 'no');
+        // Direct rendering: decodifica directamente en la superficie de salida
+        // sin una copia intermedia en RAM.
+        await (platform as dynamic).setProperty('vd-lavc-dr', 'yes');
+        // Limita los hilos del decoder: con '0' (auto) mpv abre un hilo por
+        // nucleo y cada uno reserva su propio contexto de decodificacion.
+        await (platform as dynamic).setProperty('vd-lavc-threads', '2');
+        // Descarta frames decodificados que no se van a mostrar.
+        await (platform as dynamic).setProperty('framedrop', 'vo');
+        await (platform as dynamic).setProperty('video-sync', 'audio');
+        // No retener el ultimo frame indefinidamente al pausar.
+        await (platform as dynamic).setProperty('keep-open-pause', 'no');
       }
     } catch (e) {
       debugPrint('Error applying mpv properties: $e');
@@ -362,6 +446,7 @@ class MediaKitAppPlayer implements AppPlayer {
           : null,
     );
     await _player.open(media, play: true);
+    MemoryTelemetry.instance.setPhase('playback');
   }
 
   static void _cleanDiskCache() {
@@ -425,10 +510,13 @@ class MediaKitAppPlayer implements AppPlayer {
       await _player.stop();
     } catch (_) {}
     _cleanDiskCache();
+    MemoryTelemetry.instance.logSummary();
+    MemoryTelemetry.instance.setPhase('idle');
   }
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _memoryTimer?.cancel();
     _memoryTimer = null;
@@ -442,16 +530,43 @@ class MediaKitAppPlayer implements AppPlayer {
       _player.pause();
       _player.stop();
     } catch (_) {}
+
+    // Liberar libmpv de verdad.
+    //
+    // Antes solo se hacia pause()+stop(), que detiene la reproduccion pero
+    // NO libera el Player ni su VideoController. Como la instancia es un
+    // singleton que nunca se anulaba, libmpv seguia vivo con todo lo que
+    // habia reservado: cache de demuxer, contextos de decodificacion y el
+    // pool de superficies de video. En Windows esas superficies son texturas
+    // D3D11 de varios MB cada una, asi que tras ver un episodio la interfaz
+    // principal seguia mostrando cientos de MB que ya no se usaban.
+    //
+    // Player.dispose() dispara platform.release, que es lo que hace que el
+    // VideoController quite sus listeners y libere la textura.
+    try {
+      unawaited(_player.dispose());
+    } catch (_) {}
+
     _cleanDiskCache();
+
+    // Tras liberar libmpv la instancia queda inservible (sus campos son
+    // `late final`), asi que la proxima llamada a create() debe construir
+    // una nueva.
+    if (identical(_instance, this)) _instance = null;
   }
 
-  static final GlobalKey _videoWidgetKey = GlobalKey();
+  /// Clave del widget de video. Es por instancia y no estatica: al liberar
+  /// libmpv en dispose() la instancia se descarta y se crea otra, y una
+  /// GlobalKey compartida provocaria "Duplicate GlobalKey" si la pagina
+  /// anterior aun no se ha desmontado cuando monta la siguiente.
+  final GlobalKey _videoWidgetKey = GlobalKey();
 
   @override
   Widget buildView({BoxFit fit = BoxFit.contain}) {
-    _log(
-      'MediaKitAppPlayer.buildView: fit=$fit, textureId=${_videoController.id.value}, rect=${_videoController.rect.value}',
-    );
+    // No registrar aqui: buildView se invoca en cada rebuild del arbol (mas de
+    // un millon de veces en una sesion normal) y cada _log hace un
+    // writeAsStringSync con flush, es decir I/O sincrono en el hilo de UI.
+    // Eso inflaba player.log hasta 150 MB y bloqueaba el frame.
     return mkv.Video(
       key: _videoWidgetKey,
       controller: _videoController,

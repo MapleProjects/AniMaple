@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../tokens.dart';
+import '../../services/diag_flags.dart';
 import '../../widgets/tv_focusable.dart';
 
 /// Tarjeta de póster única de la aplicación.
@@ -73,7 +74,10 @@ class PosterCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: RepaintBoundary(
+                // Diagnóstico: el RepaintBoundary crea una superficie
+                // offscreen por tarjeta. Con rasterizado por software eso es
+                // un bitmap en RAM por cada póster visible.
+                child: _maybeRepaintBoundary(
                   child: Container(
                     decoration: BoxDecoration(
                       color: AppColors.surface,
@@ -165,6 +169,16 @@ class PosterCard extends StatelessWidget {
       },
     );
   }
+}
+
+/// Envuelve en `RepaintBoundary` salvo que el diagnóstico lo desactive.
+///
+/// Cada `RepaintBoundary` mantiene una superficie offscreen. Con GPU es una
+/// textura barata; con rasterizado por software es un bitmap en la RAM del
+/// proceso por cada póster visible.
+Widget _maybeRepaintBoundary({required Widget child}) {
+  if (DiagFlags.instance.disablePosterRepaintBoundary) return child;
+  return RepaintBoundary(child: child);
 }
 
 class _PosterImage extends StatelessWidget {

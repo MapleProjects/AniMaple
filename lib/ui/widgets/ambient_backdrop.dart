@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../../services/diag_flags.dart';
 import '../tokens.dart';
 import 'cover_palette.dart';
 
@@ -66,7 +67,10 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
   Future<void> _loadGrain() async {
     final grain = await _GrainTile.of();
     if (!mounted) return;
-    setState(() => _grain = grain);
+    _grain = grain;
+    // El grano se hornea dentro de la textura de la aurora, así que hay que
+    // regenerarla cuando llega.
+    await _rebuildTexture();
   }
 
   Future<void> _resolve() async {
@@ -108,6 +112,7 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
         height: _textureHeight,
         palette: _palette,
         opacity: widget.opacity.clamp(0.0, 1.0),
+        grain: DiagFlags.instance.disableGrain ? null : _grain,
       );
       if (!mounted) {
         image.dispose();
@@ -128,6 +133,7 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
     required int height,
     required CoverPalette palette,
     required double opacity,
+    ui.Image? grain,
   }) async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
@@ -194,6 +200,36 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
         ),
     );
 
+    // Grano de papel horneado en la misma textura.
+    //
+    // Antes se pintaba aparte con un CustomPaint a pantalla completa que
+    // usaba ImageShader con TileMode.repeated y BlendMode.overlay. Eso
+    // obligaba a crear una superficie de composición del tamaño de la
+    // ventana y mezclar píxel a píxel en cada frame. Medido en Windows con
+    // rasterizado por software: ~200 MB de memoria de trabajo y picos de
+    // 3-4 s de CPU por segundo. Al dibujarlo una sola vez aquí, el coste
+    // desaparece del bucle de render.
+    if (grain != null) {
+      final matrix = Float64List.fromList(<double>[
+        1, 0, 0, 0, //
+        0, 1, 0, 0, //
+        0, 0, 1, 0, //
+        0, 0, 0, 1, //
+      ]);
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..blendMode = BlendMode.overlay
+          ..shader = ui.ImageShader(
+            grain,
+            TileMode.repeated,
+            TileMode.repeated,
+            matrix,
+          )
+          ..color = const Color.fromRGBO(255, 255, 255, 0.35),
+      );
+    }
+
     final picture = recorder.endRecording();
     try {
       return await picture.toImage(width, height);
@@ -211,7 +247,7 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
           final h = constraints.maxHeight;
           final image = _texture;
 
-          if (image == null) {
+          if (image == null || DiagFlags.instance.disableAurora) {
             return const DecoratedBox(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
@@ -234,11 +270,7 @@ class _AmbientBackdropState extends State<AmbientBackdrop> {
                   height: h,
                   filterQuality: FilterQuality.medium,
                 ),
-                if (_grain != null)
-                  CustomPaint(
-                    painter: _GrainPainter(_grain!, 0.35),
-                    size: Size(w, h),
-                  ),
+                // El grano ya va horneado en la textura de arriba.
               ],
             ),
           );
@@ -294,36 +326,4 @@ abstract final class _GrainTile {
     _image = frame.image;
     return frame.image;
   }
-}
-
-/// Pinta el grano repetido sobre toda la superficie con un shader de imagen.
-class _GrainPainter extends CustomPainter {
-  _GrainPainter(this.grain, this.strength);
-
-  final ui.Image grain;
-  final double strength;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final matrix = Float64List.fromList(<double>[
-      1, 0, 0, 0, //
-      0, 1, 0, 0, //
-      0, 0, 1, 0, //
-      0, 0, 0, 1, //
-    ]);
-    final paint = Paint()
-      ..blendMode = BlendMode.overlay
-      ..shader = ui.ImageShader(
-        grain,
-        TileMode.repeated,
-        TileMode.repeated,
-        matrix,
-      )
-      ..color = Color.fromRGBO(255, 255, 255, strength);
-    canvas.drawRect(Offset.zero & size, paint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _GrainPainter oldDelegate) =>
-      oldDelegate.grain != grain || oldDelegate.strength != strength;
 }

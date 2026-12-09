@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/anime.dart';
 import 'api_service.dart';
+import 'memory_telemetry.dart';
 
 /// Descargas offline de AniMaple.
 ///
@@ -191,10 +192,17 @@ class DownloadService {
   }
 
   Future<void> init() async {
+    // Diagnóstico: marca el consumo tras cada paso del arranque.
+    final mt = MemoryTelemetry.instance;
+    mt.mark('DL: antes de _ensureRoot');
     final root = await _ensureRoot();
+    mt.mark('DL: tras _ensureRoot (${root.path})');
     await _loadIndex(root);
+    mt.mark('DL: tras _loadIndex (${_index.length} entradas)');
     await _cleanupPartials(root);
+    mt.mark('DL: tras _cleanupPartials');
     await _loadQueue(root);
+    mt.mark('DL: tras _loadQueue (${_queue.length} en cola)');
     _loaded = true;
     version.value++;
     // Reanudar automáticamente si había elementos pendientes en la cola

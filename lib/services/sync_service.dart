@@ -361,7 +361,7 @@ class SyncService {
   /// Un GET ligero de `version` cada 30s; descarga solo si el remoto cambió.
   static void startAutoSync() {
     if (_autoSyncTimer != null) return; // ya activo
-    _autoSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    _autoSyncTimer = Timer.periodic(const Duration(seconds: 120), (_) {
       _pollRemote();
     });
     // Verificación inmediata al arrancar.

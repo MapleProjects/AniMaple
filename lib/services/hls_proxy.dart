@@ -30,7 +30,10 @@ class HlsProxy {
   final Map<String, int> _videoLengths = {};
   final Map<String, bool> _videoSupportsRanges = {};
   static const int _prefetchWindow = 4;
-  static const int _maxCacheSize = 20;
+  /// Tope de la cache de segmentos en bytes (48 MB). Antes se limitaba por
+  /// numero de segmentos (20), lo que con bitrates altos retenia cientos de MB.
+  static const int _maxCacheBytes = 48 * 1024 * 1024;
+  int _cacheBytes = 0;
 
   /// Start the proxy server on a random available loopback port.
   Future<void> start() async {
@@ -46,6 +49,7 @@ class HlsProxy {
     _server = null;
     _port = 0;
     _segmentCache.clear();
+    _cacheBytes = 0;
     _inFlight.clear();
     _playlistSegments.clear();
     _videoLengths.clear();
@@ -235,10 +239,16 @@ class HlsProxy {
   }
 
   void _addToCache(String url, Uint8List bytes) {
-    if (_segmentCache.length >= _maxCacheSize) {
-      _segmentCache.remove(_segmentCache.keys.first);
-    }
+    // Limite por bytes, no por numero de segmentos: un segmento 4K puede pesar
+    // 10-20 MB, asi que 20 segmentos podian retener 200-400 MB de RAM.
+    if (_segmentCache.containsKey(url)) return;
+    _cacheBytes += bytes.length;
     _segmentCache[url] = bytes;
+    while (_cacheBytes > _maxCacheBytes && _segmentCache.isNotEmpty) {
+      final oldest = _segmentCache.keys.first;
+      final removed = _segmentCache.remove(oldest);
+      if (removed != null) _cacheBytes -= removed.length;
+    }
   }
 
   void _triggerPrefetchAfter(String currentUrl, String referer) {

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../services/diag_flags.dart';
+import '../tokens.dart';
 import 'ambient_backdrop.dart';
 
 /// Página con fondo ambiental detrás de todo, incluida la cabecera.
@@ -26,11 +28,15 @@ class AmbientPage extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        AmbientBackdrop(
-          imageUrl: imageUrl,
-          fallbackUrl: fallbackUrl,
-          opacity: opacity,
-        ),
+        // Diagnóstico: permite apagar el fondo para medir cuánto cuesta.
+        if (DiagFlags.instance.disableBackdrop)
+          const ColoredBox(color: AppColors.bgDeep)
+        else
+          AmbientBackdrop(
+            imageUrl: imageUrl,
+            fallbackUrl: fallbackUrl,
+            opacity: opacity,
+          ),
         Positioned.fill(child: child),
       ],
     );

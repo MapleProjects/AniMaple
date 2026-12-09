@@ -14,6 +14,9 @@ import 'services/fsr_service.dart';
 import 'services/hls_proxy.dart';
 import 'services/tv_service.dart';
 import 'services/app_player.dart';
+import 'services/diag_flags.dart';
+import 'services/memory_probe.dart';
+import 'services/memory_telemetry.dart';
 import 'pages/home_page.dart';
 import 'pages/search_page.dart';
 import 'pages/calendar_page.dart';
@@ -83,6 +86,18 @@ void main() async {
     ..maximumSize = 60
     ..maximumSizeBytes = 32 << 20;
 
+  // Diagnóstico: flags para apagar componentes y aislar el consumo.
+  await DiagFlags.load();
+  MemoryProbe.ensureInitialized();
+
+  // Telemetría de memoria desde el arranque. Antes solo se activaba al crear
+  // el reproductor, así que el consumo de la interfaz principal (el que más
+  // pesa en reposo) no quedaba registrado en ningún sitio.
+  MemoryTelemetry.instance
+    ..setPhase('startup')
+    ..start();
+  MemoryTelemetry.instance.mark('main() tras ensureInitialized');
+
   // Modo de medición: permite conocer el consumo base del motor Flutter sin
   // la interfaz de la aplicación. No se usa en compilaciones normales.
   if (const bool.fromEnvironment('MAPLE_MINIMAL')) {
@@ -95,14 +110,29 @@ void main() async {
     // MediaKit se inicializa la primera vez que se abre un reproductor, no al
     // arrancar: cargar libmpv en el menú cuesta memoria sin usarse.
   }
+  // Diagnóstico del arranque: marca el consumo tras cada paso para saber
+  // cuál de los servicios es responsable del salto inicial.
+  final mt = MemoryTelemetry.instance;
+  mt.mark('antes de ApiService.init');
   ApiService.init();
+  mt.mark('tras ApiService.init');
   unawaited(HlsProxy.instance.start());
-  unawaited(DownloadService.instance.init());
+  unawaited(
+    DownloadService.instance.init().then(
+      (_) => mt.mark('tras DownloadService.init'),
+    ),
+  );
   unawaited(FsrService.init());
-  unawaited(AppPlayer.clearPlaybackCacheGlobal());
+  unawaited(
+    AppPlayer.clearPlaybackCacheGlobal().then(
+      (_) => mt.mark('tras clearPlaybackCache'),
+    ),
+  );
+  mt.mark('servicios lanzados');
 
   unawaited(() async {
     await SyncService.initialize();
+    mt.mark('tras SyncService.initialize');
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SyncService.startAutoSync();
       SyncService.watchConnectivity();
@@ -274,6 +304,9 @@ class _MainShellState extends State<MainShell> {
       _currentIndex = index;
       _visitedTabs.add(index);
     });
+    // Punto de control: permite ver en player.log cuánta RAM añade cada
+    // pestaña al montarse por primera vez.
+    MemoryTelemetry.instance.mark('tab $index montada');
     // Refresh pages that need fresh data when tab becomes active
     if (index == 3) _historyKey.currentState?.refresh();
     if (index == 4) _followingKey.currentState?.refresh();
@@ -294,7 +327,11 @@ class _MainShellState extends State<MainShell> {
             body: Stack(
               fit: StackFit.expand,
               children: [
-                const AmbientBackdrop(opacity: 0.85),
+                // Diagnóstico: el fondo del shell también respeta el flag.
+                if (DiagFlags.instance.disableBackdrop)
+                  const ColoredBox(color: AppColors.bgDeep)
+                else
+                  const AmbientBackdrop(opacity: 0.85),
                 Row(
                   children: [
                     Container(

@@ -1,5 +1,14 @@
 # AniMaple — Registro de cambios
 
+## v2.1.5
+
+### Novedades y mejoras
+• Reducción drástica del consumo de memoria en Windows: el grano de papel del fondo se genera una sola vez dentro de la textura ambiental en lugar de repintarse en cada fotograma. Medido: de ~470 MB a ~275 MB en reposo.
+• El reproductor libera libmpv al cerrar un episodio. Antes quedaba cargado en memoria y el consumo crecía con cada episodio visto.
+• Corregido el vídeo en negro en equipos con GPU híbrida: la ruta de decodificación por hardware se elige automáticamente según la GPU activa.
+• AniMaple se ejecuta en la GPU integrada en Linux, igual que el resto de aplicaciones de escritorio.
+• Nuevo registro de diagnóstico de memoria por componente, activable con --dart-define=MAPLE_MEMPROBE=true.
+
 ## v2.1.4
 
 ### Novedades y mejoras

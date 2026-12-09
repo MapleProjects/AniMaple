@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 
 import '../models/anime.dart';
 import '../services/api_service.dart';
+import '../services/diag_flags.dart';
 import '../services/sync_service.dart';
 import '../services/tv_service.dart';
 import '../ui/tokens.dart';
@@ -136,6 +137,11 @@ class _HomePageState extends State<HomePage> {
         Platform.isWindows ||
         MediaQuery.sizeOf(context).width > 800;
 
+    // Diagnóstico: contenido vacío para medir solo el shell.
+    if (DiagFlags.instance.emptyHome) {
+      return const ColoredBox(color: AppColors.bgDeep);
+    }
+
     final headerHeight = GlassHeader.heightOf(context, height: 44);
     final header = GlassHeader(
       height: 44,
@@ -188,7 +194,10 @@ class _HomePageState extends State<HomePage> {
                                 SliverToBoxAdapter(
                                   child: SizedBox(height: headerHeight),
                                 ),
-                                if (_recent.isNotEmpty)
+                                // Diagnóstico: permite apagar el carrusel
+                                // para medir su coste aislado.
+                                if (_recent.isNotEmpty &&
+                                    !DiagFlags.instance.disableCarousel)
                                   SliverToBoxAdapter(
                                     child: _HeroCarousel(
                                       episodes: _takeHero(_recent),
@@ -444,6 +453,10 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     _timer = Timer.periodic(_rotation, (_) {
       if (!mounted || !_controller.hasClients) return;
       final next = (_index + 1) % widget.episodes.length;
+      if (DiagFlags.instance.carouselNoAnimation) {
+        _controller.jumpToPage(next);
+        return;
+      }
       _controller.animateToPage(
         next,
         duration: const Duration(milliseconds: 520),
@@ -467,9 +480,8 @@ class _HeroCarouselState extends State<_HeroCarousel> {
       ),
       child: SizedBox(
         height: height,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-          child: Stack(
+        child: _clipCarousel(
+          Stack(
             children: [
               PageView.builder(
                 controller: _controller,
@@ -523,6 +535,18 @@ class _HeroCarouselState extends State<_HeroCarousel> {
           ),
         ),
       ),
+    );
+  }
+
+  /// Envuelve el carrusel en ClipRRect salvo que el diagnóstico lo desactive.
+  ///
+  /// El recorte redondeado obliga a una máscara por frame. Con rasterizado
+  /// por software esa máscara es una superficie extra del tamaño del hero.
+  Widget _clipCarousel(Widget child) {
+    if (DiagFlags.instance.carouselNoClip) return child;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(AppRadius.lg),
+      child: child,
     );
   }
 }
