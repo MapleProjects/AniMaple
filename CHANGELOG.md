@@ -1,5 +1,11 @@
 # AniMaple — Registro de cambios
 
+## v2.1.6
+
+### Novedades y mejoras
+• La comprobación de actualizaciones ya no se desactiva si el arranque coincide con un corte de red. Antes, un fallo puntual dejaba la aplicación sin buscar versiones nuevas durante toda la sesión.
+• Se comprueba si hay actualizaciones cada 3 horas mientras la aplicación está abierta, no solo al iniciarla.
+
 ## v2.1.5
 
 ### Novedades y mejoras

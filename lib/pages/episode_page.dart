@@ -141,6 +141,50 @@ class _EpisodePageState extends State<EpisodePage>
   int _stallTicks = 0;
   int _reconnectAttempts = 0;
 
+  /// El usuario pausó a propósito.
+  ///
+  /// Sin esta bandera no se puede distinguir una pausa deliberada de una
+  /// pausa que provoca el sistema (pérdida de foco de audio, el televisor
+  /// suspendiendo la actividad, un cambio de app). El watchdog de stall solo
+  /// miraba `isPlaying`, así que cuando el reproductor quedaba pausado por su
+  /// cuenta nadie lo reanudaba: la pantalla se quedaba en negro con el botón
+  /// de play y el episodio no continuaba.
+  bool _userPaused = false;
+
+  /// Ticks consecutivos con el reproductor pausado sin que el usuario lo haya
+  /// pedido. Al llegar al umbral se intenta reanudar.
+  int _unintendedPauseTicks = 0;
+
+  /// Comprueba si el reproductor arrancó tras reanudarlo; si no, reabre.
+  Timer? _reopenCheckTimer;
+
+  /// Registra una pausa pedida por el usuario.
+  ///
+  /// Es el único punto que debe marcar la intención de pausa: además de la
+  /// bandera, invalida cualquier recuperación automática en curso. El timer de
+  /// reconexión es periódico (6 s) y su tick hace open()+play() sin mirar la
+  /// intención del usuario, así que si sobrevive a la pausa reanuda la
+  /// reproducción por su cuenta (evidencia en player.log: '[PLAYING] false' y
+  /// 4 s después 'Reconnect intent: ... (resume 342375ms)').
+  void _markUserPaused() {
+    _userPaused = true;
+    _unintendedPauseTicks = 0;
+    _stallTicks = 0;
+    _reopenCheckTimer?.cancel();
+    _reopenCheckTimer = null;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnecting = false;
+    if (mounted) setState(() {});
+  }
+
+  /// Registra que el usuario quiere reproducir (reanudar o abrir una fuente).
+  void _markUserPlaying() {
+    _userPaused = false;
+    _unintendedPauseTicks = 0;
+    _stallTicks = 0;
+  }
+
   bool _prewarming = false;
 
   bool _probing = false;
@@ -208,7 +252,9 @@ class _EpisodePageState extends State<EpisodePage>
               }
             });
             if (!isInPip) {
-              // Exiting PiP — pause video so audio stops
+              // Exiting PiP — pause video so audio stops. Es una parada pedida
+              // por el usuario, así que el watchdog no debe reanudarla.
+              _markUserPaused();
               _player.pause();
               SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
             }
@@ -244,6 +290,7 @@ class _EpisodePageState extends State<EpisodePage>
           _player.seekTo(ms);
           break;
         case 'mediaStop':
+          _markUserPaused();
           _player.pause();
           _dismissMediaNotification();
           break;
@@ -352,10 +399,12 @@ class _EpisodePageState extends State<EpisodePage>
           return KeyEventResult.handled;
         }
         if (key == LogicalKeyboardKey.mediaPlay) {
+          _markUserPlaying();
           _player.play();
           return KeyEventResult.handled;
         }
         if (key == LogicalKeyboardKey.mediaPause) {
+          _markUserPaused();
           _player.pause();
           return KeyEventResult.handled;
         }
@@ -524,10 +573,12 @@ class _EpisodePageState extends State<EpisodePage>
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.mediaPlay) {
+      _markUserPlaying();
       _player.play();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.mediaPause) {
+      _markUserPaused();
       _player.pause();
       return KeyEventResult.handled;
     }
@@ -857,7 +908,8 @@ class _EpisodePageState extends State<EpisodePage>
       debugPrint(
         'EpisodePage: Ignored premature onFinished at $pos ms / $dur ms',
       );
-      _player.play();
+      // Un EOF prematuro no puede pisar una pausa deliberada del usuario.
+      if (!_userPaused) _player.play();
       return;
     }
     if (_player.finishedCount.value > 0 && mounted && !_autoPlayedNext) {
@@ -903,15 +955,56 @@ class _EpisodePageState extends State<EpisodePage>
 
   bool _videoErrorShown = false;
 
+  /// Errores que dejan el reproductor inservible aunque `isPlaying` siga en
+  /// true durante un instante.
+  ///
+  /// ExoPlayer reporta el fallo y cierra el decoder, pero la bandera de
+  /// reproducción tarda un tick en actualizarse. Con el filtro anterior
+  /// ("ignorar si isPlaying") el error se descartaba, el player quedaba
+  /// muerto y el watchdog solo llamaba a play() sobre un reproductor cerrado:
+  /// el episodio se quedaba congelado en la pantalla de play y no continuaba.
+  static bool _isFatalPlaybackError(String err) {
+    const fatal = [
+      'ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE',
+      'ERROR_CODE_IO_FILE_NOT_FOUND',
+      'ERROR_CODE_IO_NO_PERMISSION',
+      'ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED',
+      'ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE',
+      'ERROR_CODE_IO_BAD_HTTP_STATUS',
+      'ERROR_CODE_PARSING_CONTAINER_MALFORMED',
+      'ERROR_CODE_PARSING_MANIFEST_MALFORMED',
+      'ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED',
+      'ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED',
+      'ERROR_CODE_DECODER_INIT_FAILED',
+      'ERROR_CODE_DECODER_QUERY_FAILED',
+      'ERROR_CODE_DECODING_FAILED',
+      'ERROR_CODE_DECODING_FORMAT_UNSUPPORTED',
+      'ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES',
+    ];
+    return fatal.any(err.contains);
+  }
+
   void _onError() {
     final err = _player.error.value;
     if (err != null && err.isNotEmpty) {
       debugPrint('VIDEO ERROR: $err');
-      if (_player.isPlaying.value) {
+      // Solo se ignora un error si el reproductor sigue vivo de verdad.
+      // Los errores de E/S y de decodificación cierran el decoder, así que
+      // hay que tratarlos siempre aunque isPlaying aún no se haya actualizado.
+      if (_player.isPlaying.value && !_isFatalPlaybackError(err)) {
         debugPrint('Ignoring non-fatal error while actively playing: $err');
         return;
       }
       final hadSource = _lastVideoUrl != null && _lastVideoUrl!.isNotEmpty;
+
+      // Con el usuario en pausa no se reabre nada: un error de red mientras
+      // está pausado (el stream caduca, se cae el proxy) disparaba failover o
+      // reconexión, y ambos hacen open()+play() encima de la pausa. El error
+      // se registra y se reintenta cuando el usuario reanude.
+      if (_userPaused) {
+        debugPrint('Error ignorado durante pausa del usuario: $err');
+        return;
+      }
 
       if (hadSource && !_sourceStarted && !_reconnecting) {
         if (_failoverToNextServer()) return;
@@ -964,6 +1057,8 @@ class _EpisodePageState extends State<EpisodePage>
 
   void _startReconnect() {
     if (_reconnecting) return;
+    // Nunca reconectar por encima de una pausa explícita del usuario.
+    if (_userPaused) return;
     _reconnecting = true;
     _videoErrorShown = false;
     final pos = _player.positionMs.value;
@@ -973,6 +1068,13 @@ class _EpisodePageState extends State<EpisodePage>
     void doReconnect() {
       if (!mounted || _player.isDisposed) {
         _reconnectTimer?.cancel();
+        return;
+      }
+      // La pausa del usuario manda sobre cualquier recuperación automática.
+      // Sin este corte, el timer periódico reabre la fuente y llama a play()
+      // encima de una pausa deliberada.
+      if (_userPaused) {
+        _stopReconnect();
         return;
       }
       if (_player.isPlaying.value) {
@@ -1028,6 +1130,13 @@ class _EpisodePageState extends State<EpisodePage>
       // o reconexión activa y el usuario no pausó. mpv mantiene buffering=true
       // mientras está pausado, así que sin el chequeo de isPlaying el watchdog
       // reconstruía el stream y reanudaba la reproducción por su cuenta.
+      if (_currentVideoType == 'embed') {
+        // El embed lo reproduce el WebView: el reproductor nativo está
+        // pausado a propósito y no hay nada que vigilar.
+        _stallTicks = 0;
+        _unintendedPauseTicks = 0;
+        return;
+      }
       if (_sourceStarted &&
           !_reconnecting &&
           !_isDragging &&
@@ -1045,8 +1154,69 @@ class _EpisodePageState extends State<EpisodePage>
         } else {
           _stallTicks = 0;
         }
+        _unintendedPauseTicks = 0;
+      } else if (_sourceStarted &&
+          !_reconnecting &&
+          !_isDragging &&
+          !_userPaused &&
+          !_player.isPlaying.value &&
+          !_player.isLoading.value) {
+        // Pausa que el usuario no pidió.
+        //
+        // El sistema puede pausar la reproducción por su cuenta: pérdida de
+        // foco de audio, el televisor suspendiendo la actividad, un cambio de
+        // app. Antes esto se quedaba así para siempre porque el watchdog solo
+        // miraba el caso "reproduciendo pero con buffer atascado". Se da un
+        // margen de 3 s para no pelearse con transiciones normales.
+        _unintendedPauseTicks++;
+        if (_unintendedPauseTicks >= 3) {
+          debugPrint(
+            'EpisodePage: pausa no intencionada detectada '
+            '(${_unintendedPauseTicks}s). Reanudando.',
+          );
+          _unintendedPauseTicks = 0;
+          // play() no sirve si el decoder se cerró por un error de E/S: hay
+          // que reabrir la fuente. Se intenta play() primero porque es
+          // barato y suficiente cuando solo se perdió el foco de audio; si
+          // tras un margen sigue sin reproducir, se reabre el stream.
+          _player.play();
+          _scheduleReopenIfStillStalled();
+        }
       } else {
         _stallTicks = 0;
+        if (_userPaused) _unintendedPauseTicks = 0;
+      }
+    });
+  }
+
+  /// Si tras reanudar el reproductor sigue sin arrancar, reabre la fuente.
+  ///
+  /// Cubre el caso en que ExoPlayer cerró el decoder por un error de E/S
+  /// (por ejemplo ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE al final de un
+  /// segmento): el objeto Player sigue existiendo pero sin fuente, así que
+  /// play() no hace nada y el episodio queda congelado.
+  void _scheduleReopenIfStillStalled() {
+    _reopenCheckTimer?.cancel();
+    _reopenCheckTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted || _player.isDisposed || _userPaused) return;
+      if (_player.isPlaying.value || _player.isLoading.value) return;
+      final url = _lastVideoUrl;
+      if (url == null || url.isEmpty) return;
+      final pos = _player.positionMs.value;
+      if (pos > 0) _lastPositionMs = pos;
+      debugPrint(
+        'EpisodePage: el reproductor sigue parado tras reanudar. '
+        'Reabriendo fuente en ${_lastPositionMs}ms.',
+      );
+      try {
+        _player.open(
+          url,
+          headers: _lastVideoHeaders,
+          startPositionMs: _lastPositionMs > 0 ? _lastPositionMs : null,
+        );
+        _player.play();
+      } catch (e) {
+        debugPrint('EpisodePage: reopen error: $e');
       }
     });
   }
@@ -1284,6 +1454,7 @@ class _EpisodePageState extends State<EpisodePage>
     _seekDebounceTimer?.cancel();
     _reconnectTimer?.cancel();
     _stallWatchdogTimer?.cancel();
+    _reopenCheckTimer?.cancel();
     _playerFocusNode.dispose();
     _pageContentFocusNode.dispose();
     _prevBtnFocusNode.dispose();
@@ -1577,6 +1748,9 @@ class _EpisodePageState extends State<EpisodePage>
   }
 
   Future<void> _playServer(ServerMirror server) async {
+    // Abrir un servidor es una acción explícita del usuario (o de un failover
+    // que él provocó): la intención de pausa ya no aplica.
+    _markUserPlaying();
     if (mounted) {
       setState(() {
         _activeServer = server.server;
@@ -1602,6 +1776,10 @@ class _EpisodePageState extends State<EpisodePage>
 
         debugPrint('PLAYING: $videoUrl (type=$videoType)');
         if (videoType == 'embed') {
+          // El embed se reproduce en el WebView, no en el reproductor nativo.
+          // Se marca pausa para que el watchdog no intente reanudar un
+          // reproductor que ya no es el que muestra el video.
+          _markUserPaused();
           _player.pause();
           _stopReconnect();
           if (mounted) {
@@ -1710,6 +1888,9 @@ class _EpisodePageState extends State<EpisodePage>
     if (!detail.episodes.any((e) => e.number == newEp)) return;
     if (newEp == _currentEp) return;
 
+    // Cambiar de episodio es una acción explícita: el nuevo capítulo debe
+    // arrancar aunque el anterior estuviera pausado.
+    _markUserPlaying();
     try {
       await _player.pause();
     } catch (_) {}
@@ -2020,7 +2201,10 @@ class _EpisodePageState extends State<EpisodePage>
 
   void _togglePlayPause() {
     final ps = _player.isPlaying.value;
+    // Cualquier pausa o reanudación desde aquí es intención explícita del
+    // usuario, así que el watchdog no debe deshacerla.
     if (ps) {
+      _markUserPaused();
       _player.pause();
       if (!_isPipMode) {
         setState(() {
@@ -2033,7 +2217,13 @@ class _EpisodePageState extends State<EpisodePage>
       }
       _hideTimer?.cancel();
     } else {
+      _markUserPlaying();
       _player.play();
+      // Si el decoder murió mientras estaba pausado (error de E/S, stream
+      // caducado), play() no arranca nada. El watchdog ya no cubre este caso
+      // porque la pausa era intencionada, así que se arma la comprobación de
+      // reapertura para que el episodio no quede congelado tras reanudar.
+      _scheduleReopenIfStillStalled();
       if (!_isPipMode) {
         if (TvService.isTvMode) {
           _tvFocus = _PlayerTvFocus.none;

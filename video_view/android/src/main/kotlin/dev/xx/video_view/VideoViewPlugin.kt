@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.PorterDuff
 import android.os.Handler
 import android.view.WindowManager.LayoutParams
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -86,6 +87,20 @@ class VideoController(
 			.setTrackSelector(trackSelector)
 			.setLoadControl(loadControl)
 			.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+			.setAudioAttributes(
+				AudioAttributes.Builder()
+					.setUsage(C.USAGE_MEDIA)
+					.setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+					.build(),
+				// handleAudioFocus = true
+				//
+				// Sin esto ExoPlayer no pide foco de audio, así que el sistema
+				// puede pausar la reproducción cuando otra app reclama el foco
+				// (o al volver de segundo plano) sin que nadie lo gestione: el
+				// reproductor se quedaba pausado y el episodio no continuaba.
+				// Con el foco gestionado, ExoPlayer pausa y reanuda solo.
+				true
+			)
 			.build()
 	}
 	private val handler = Handler(exoPlayer.applicationLooper)

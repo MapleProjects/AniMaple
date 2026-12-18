@@ -47,7 +47,7 @@ class UpdateService {
   static const _repoName = 'AniMaple';
 
   /// Versión de la app por defecto / compilada.
-  static const String appVersion = '2.1.5';
+  static const String appVersion = '2.1.6';
 
   /// Notifica a la UI cuando hay (o deja de haber) una actualización.
   static final ValueNotifier<bool> hasUpdate = ValueNotifier(false);
@@ -82,11 +82,17 @@ class UpdateService {
     return _currentVersion;
   }
 
-  /// Consulta la última release de GitHub una vez. Idempotente por proceso.
+  /// Consulta la última release de GitHub.
+  ///
   /// Silencioso ante errores de red — nunca bloquea el arranque.
-  static Future<bool> checkForUpdate() async {
-    if (_checked) return isUpdateAvailable;
-    _checked = true;
+  ///
+  /// `_checked` solo se marca cuando la consulta termina bien. Antes se ponía
+  /// antes de la petición, así que un fallo de red (o simplemente arrancar sin
+  /// conexión) dejaba la comprobación desactivada para el resto de la sesión:
+  /// la app podía estar horas abierta y nunca volver a mirar si había una
+  /// versión nueva. Con [force] se ignora el cacheo y se consulta de nuevo.
+  static Future<bool> checkForUpdate({bool force = false}) async {
+    if (_checked && !force) return isUpdateAvailable;
     try {
       await _loadCurrentVersion();
       final resp = await http
@@ -199,11 +205,13 @@ class UpdateService {
           checksumsUrl: checksumsUrl,
         );
         hasUpdate.value = true;
+        _checked = true;
         debugPrint(
           'Update: disponible $latest ($downloadFileName, actual: $currentVersion)',
         );
         return true;
       }
+      _checked = true;
       debugPrint('Update: sin novedades ($latest == $currentVersion)');
       return false;
     } catch (e) {

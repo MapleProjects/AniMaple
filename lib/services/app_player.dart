@@ -111,6 +111,14 @@ class MediaKitAppPlayer implements AppPlayer {
   DateTime? _lastSeekTime;
   Timer? _memoryTimer;
 
+  /// Última orden explícita del usuario fue pausar.
+  ///
+  /// Los guardas de EOF prematuro de este nivel llaman a play() para
+  /// recuperarse de un `completed` espurio. Si el usuario pausó, esa
+  /// recuperación reanudaría la reproducción por su cuenta, así que se
+  /// consulta esta bandera antes de reanudar.
+  bool _userPaused = false;
+
   static File? _logFile;
   static final List<String> _logBuffer = <String>[];
   static Timer? _logFlushTimer;
@@ -281,14 +289,14 @@ class MediaKitAppPlayer implements AppPlayer {
               DateTime.now().difference(_lastSeekTime!) <
                   const Duration(seconds: 4)) {
             debugPrint('MediaKit: completed ignorado inmediatamente tras seek');
-            _player.play();
+            if (!_userPaused) _player.play();
             return;
           }
           if (dur > 20000 && pos < (dur - 15000)) {
             debugPrint(
               'MediaKit: spurious completed/eof ignored at $pos ms / $dur ms',
             );
-            _player.play();
+            if (!_userPaused) _player.play();
             return;
           }
           _finishedCount.value = _finishedCount.value + 1;
@@ -308,6 +316,7 @@ class MediaKitAppPlayer implements AppPlayer {
 
   void _reset() {
     _disposed = false;
+    _userPaused = false;
     _isPlaying.value = false;
     _isLoading.value = true;
     _positionMs.value = 0;
@@ -438,6 +447,7 @@ class MediaKitAppPlayer implements AppPlayer {
     _log(
       'MediaKitAppPlayer.open: url=$url, startPositionMs=$startPositionMs, headers=$effectiveHeaders',
     );
+    _userPaused = false;
     final media = mk.Media(
       url,
       httpHeaders: effectiveHeaders,
@@ -475,12 +485,14 @@ class MediaKitAppPlayer implements AppPlayer {
   @override
   Future<void> play() async {
     if (_disposed) return;
+    _userPaused = false;
     await _player.play();
   }
 
   @override
   Future<void> pause() async {
     if (_disposed) return;
+    _userPaused = true;
     await _player.pause();
   }
 

@@ -207,8 +207,15 @@ void main() async {
         );
       });
 
-      Future.delayed(const Duration(milliseconds: 2500), () async {
-        final hasUpdate = await UpdateService.checkForUpdate();
+      // Comprobación de actualizaciones al arrancar y luego cada 3 horas.
+      //
+      // Antes solo se miraba una vez, 2.5 s después de abrir. Si la app se
+      // quedaba abierta (o si el arranque coincidía con un corte de red) no
+      // volvía a mirar nunca, así que una release nueva podía pasar días sin
+      // detectarse. El re-chequeo periódico lo resuelve sin molestar: solo
+      // muestra el diálogo cuando aparece una versión que antes no estaba.
+      Future<void> checkUpdates({bool force = false}) async {
+        final hasUpdate = await UpdateService.checkForUpdate(force: force);
         if (!hasUpdate) return;
         final ctx = AniMapleApp.navigatorKey.currentContext;
         if (ctx == null || !ctx.mounted) return;
@@ -219,7 +226,13 @@ void main() async {
             AniMapleApp.navigatorKey.currentContext!,
           );
         }
-      });
+      }
+
+      Future.delayed(const Duration(milliseconds: 2500), () => checkUpdates());
+      Timer.periodic(
+        const Duration(hours: 3),
+        (_) => checkUpdates(force: true),
+      );
     });
   }());
 
